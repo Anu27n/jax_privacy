@@ -72,7 +72,9 @@ def _scores_with_circular_roc(
 class CanaryScoreAuditorTest(parameterized.TestCase):
 
   def test_bootstrap_params_empty_quantiles(self):
-    with self.assertRaisesRegex(ValueError, 'quantiles cannot be empty'):
+    with self.assertRaisesRegex(
+        ValueError, 'Expected quantiles to be non-empty'
+    ):
       auditing.BootstrapParams(quantiles=[])
 
   @parameterized.named_parameters(
@@ -80,17 +82,19 @@ class CanaryScoreAuditorTest(parameterized.TestCase):
       ('2d', [[0.25, 0.75]]),
   )
   def test_bootstrap_params_non_1d_quantiles(self, quantiles):
-    with self.assertRaisesRegex(ValueError, 'quantiles must be a 1-D sequence'):
+    with self.assertRaisesRegex(
+        ValueError, 'Expected quantiles to have ndim=1'
+    ):
       auditing.BootstrapParams(quantiles=quantiles)
 
   @parameterized.named_parameters(('zero', (0, 0.5)), ('one', (0.5, 1)))
   def test_bootstrap_params_quantiles_out_of_range(self, quantiles):
-    with self.assertRaisesRegex(ValueError, 'quantiles must be in'):
+    with self.assertRaisesRegex(ValueError, 'Expected quantiles='):
       auditing.BootstrapParams(quantiles=quantiles)
 
   def test_bootstrap_params_confidence_interval_illegal_confidence(self):
     for confidence in [-1, 0, 1, 2]:
-      with self.assertRaisesRegex(ValueError, 'confidence must be in'):
+      with self.assertRaisesRegex(ValueError, 'Expected confidence='):
         auditing.BootstrapParams.confidence_interval(confidence=confidence)
 
   @parameterized.named_parameters(
@@ -138,10 +142,17 @@ class CanaryScoreAuditorTest(parameterized.TestCase):
   @parameterized.parameters(
       ((),),
       ((1,),),
+      ((1, 2, 3),),
+  )
+  def test_pareto_frontier_bad_ndim(self, shape):
+    points = np.zeros(shape, dtype=np.int64)
+    with self.assertRaisesRegex(ValueError, 'Expected points to have ndim=2'):
+      auditing._pareto_frontier(points)
+
+  @parameterized.parameters(
       ((1, 2),),
       ((2, 1),),
       ((2, 3),),
-      ((1, 2, 3),),
   )
   def test_pareto_frontier_bad_shape(self, shape):
     points = np.zeros(shape, dtype=np.int64)
@@ -748,9 +759,9 @@ class CanaryScoreAuditorTest(parameterized.TestCase):
   def test_auditor_raises_empty_scores(self):
     scores = []
     other_scores = [1, 2, 3]
-    with self.assertRaisesRegex(ValueError, 'must be non-empty'):
+    with self.assertRaisesRegex(ValueError, 'to be non-empty'):
       auditing.CanaryScoreAuditor(scores, other_scores)
-    with self.assertRaisesRegex(ValueError, 'must be non-empty'):
+    with self.assertRaisesRegex(ValueError, 'to be non-empty'):
       auditing.CanaryScoreAuditor(other_scores, scores)
 
   @parameterized.named_parameters(
@@ -760,9 +771,9 @@ class CanaryScoreAuditorTest(parameterized.TestCase):
   )
   def test_auditor_raises_wrong_dim_scores(self, scores):
     other_scores = [1, 2, 3]
-    with self.assertRaisesRegex(ValueError, 'must be 1-dimensional'):
+    with self.assertRaisesRegex(ValueError, 'to have ndim=1'):
       auditing.CanaryScoreAuditor(scores, other_scores)
-    with self.assertRaisesRegex(ValueError, 'must be 1-dimensional'):
+    with self.assertRaisesRegex(ValueError, 'to have ndim=1'):
       auditing.CanaryScoreAuditor(other_scores, scores)
 
   def test_auditor_accepts_jax_array(self):
@@ -775,6 +786,25 @@ class CanaryScoreAuditorTest(parameterized.TestCase):
         [1.0, 2.0, 3.0], [-1.0, 0.0, 0.5, 1.5]
     )
     self.assertEqual(auditor.num_canaries, (3, 4))
+
+  def test_in_and_out_scores_properties_are_read_only(self):
+    raw_in = np.array([1.0, 2.0, 3.0])
+    raw_out = np.array([-1.0, 0.0, 0.5, 1.5])
+    auditor = auditing.CanaryScoreAuditor(raw_in, raw_out)
+    np.testing.assert_array_equal(auditor.in_scores, [1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(auditor.out_scores, [-1.0, 0.0, 0.5, 1.5])
+    self.assertFalse(auditor.in_scores.flags.writeable)
+    self.assertFalse(auditor.out_scores.flags.writeable)
+
+    # Mutating caller input must not mutate stored scores.
+    raw_in[0] = 99.0
+    raw_out[0] = -99.0
+    np.testing.assert_array_equal(auditor.in_scores, [1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(auditor.out_scores, [-1.0, 0.0, 0.5, 1.5])
+    with self.assertRaises(ValueError):
+      auditor.in_scores[0] = 42.0
+    with self.assertRaises(ValueError):
+      auditor.out_scores[0] = 42.0
 
   def test_scalar_methods_return_python_float(self):
     auditor = auditing.CanaryScoreAuditor(np.arange(100) + 1.5, np.arange(100))

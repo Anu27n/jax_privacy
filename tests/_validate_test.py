@@ -50,6 +50,64 @@ class ValidateTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'Expected y='):
       _validate.in_range(0, 1, x=0.5, y=1.5)
 
+  def test_array_values(self):
+    _validate.non_negative(x=[0.0, 1.0], y=jax.numpy.zeros((2, 2)))
+    _validate.positive(x=[0.5, 1.0], y=jax.numpy.ones((2, 2)))
+    _validate.in_range(0, 1, closed='neither', x=[0.25, 0.75])
+    with self.assertRaisesRegex(ValueError, 'Expected x='):
+      _validate.non_negative(x=[0.0, -0.1])
+    with self.assertRaisesRegex(ValueError, 'Expected x='):
+      _validate.positive(x=[1.0, 0.0])
+    with self.assertRaisesRegex(ValueError, 'Expected x='):
+      _validate.in_range(0, 1, closed='neither', x=[0.5, 1.0])
+
+  def test_finite(self):
+    _validate.finite(x=1.0, y=[0.0, -2.0], z=jax.numpy.zeros(3))
+    with self.assertRaisesRegex(ValueError, 'Expected y=inf to be finite. Why'):
+      _validate.finite(context='Why', x=1.0, y=float('inf'))
+    with self.assertRaisesRegex(ValueError, 'Expected x='):
+      _validate.finite(x=[1.0, float('nan')])
+
+  def test_ndim(self):
+    _validate.ndim(1, x=[1, 2, 3], y=jax.numpy.zeros(4))
+    _validate.ndim(2, m=jax.numpy.eye(3))
+    with self.assertRaisesRegex(ValueError, 'Expected x to have ndim=1, got 0'):
+      _validate.ndim(1, x=3.0)
+    with self.assertRaisesRegex(ValueError, 'Expected y to have ndim=1, got 2'):
+      _validate.ndim(1, x=[1, 2], y=[[1, 2]])
+
+  def test_divisible(self):
+    _validate.divisible(x=0, y=4)
+    _validate.divisible(x=8, y=4)
+    with self.assertRaisesRegex(ValueError, 'x=5 must be divisible by y=4'):
+      _validate.divisible(x=5, y=4)
+    with self.assertRaisesRegex(ValueError, 'Expected y=0 > 0'):
+      _validate.divisible(x=4, y=0)
+    with self.assertRaisesRegex(ValueError, 'Expected 2 keyword arguments'):
+      _validate.divisible(x=4)
+
+  def test_non_empty(self):
+    _validate.non_empty(
+        x=[1], y=(1, 2), z=jax.numpy.zeros(3), s=jax.numpy.array(1)
+    )
+    with self.assertRaisesRegex(ValueError, 'Expected x to be non-empty'):
+      _validate.non_empty(x=[])
+    with self.assertRaisesRegex(ValueError, 'Expected y to be non-empty'):
+      _validate.non_empty(x=[1], y=jax.numpy.zeros((0, 2)))
+    with self.assertRaisesRegex(ValueError, 'Expected y to be non-empty'):
+      _validate.non_empty(x=[1], y=jax.numpy.zeros((2, 0)))
+
+  def test_same_shape(self):
+    _validate.same_shape(
+        x=jax.numpy.zeros((2, 3)), y=jax.numpy.ones((2, 3)), z=[[1, 2, 3]] * 2
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r'Expected all of \(x, y\) to have the same shape, got'
+        r' x=\(2, 3\), y=\(2, 2\)',
+    ):
+      _validate.same_shape(x=jax.numpy.zeros((2, 3)), y=jax.numpy.zeros((2, 2)))
+
   def test_jitted(self):
     _validate.jitted(False)
     with self.assertRaisesRegex(RuntimeError, 'within a jitted context'):
@@ -72,17 +130,44 @@ class ValidateTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'AxisType.Auto'):
       _validate.explicit_mesh(status=False, device_mesh=explicit)
 
+  def test_is_none(self):
+    _validate.is_none(x=None, y=None)
+    with self.assertRaisesRegex(ValueError, r'^Expected x=5 to be None\.$'):
+      _validate.is_none(x=5)
+    with self.assertRaisesRegex(
+        ValueError, r'^Expected x=5 to be None\. Extra context\.$'
+    ):
+      _validate.is_none('Extra context.', x=5)
 
-class PositiveTest(parameterized.TestCase):
+  def test_not_none(self):
+    _validate.not_none(x=0, y=False)
+    with self.assertRaisesRegex(ValueError, r'^Expected x to not be None\.$'):
+      _validate.not_none(x=None)
+    with self.assertRaisesRegex(
+        ValueError, r'^Expected x to not be None\. Extra context\.$'
+    ):
+      _validate.not_none('Extra context.', x=None)
 
-  @parameterized.parameters(1, 0.5, 1e-12)
-  def test_accepts_finite_positive(self, value):
-    _validate.positive(x=value)
+  def test_is_int(self):
+    _validate.is_int(x=3, y=3.0)
+    with self.assertRaisesRegex(
+        ValueError, r'^Expected x=2\.5 to be an integer\.$'
+    ):
+      _validate.is_int(x=2.5)
+    with self.assertRaisesRegex(
+        ValueError, r'^Expected x=2\.5 to be an integer\. Extra context\.$'
+    ):
+      _validate.is_int(context='Extra context.', x=2.5)
 
-  @parameterized.parameters(0, -1.0, float('nan'), float('inf'))
-  def test_rejects_non_positive_or_non_finite(self, value):
-    with self.assertRaisesRegex(ValueError, r'Expected x=.* > 0'):
-      _validate.positive(x=value)
+  def test_non_negative_and_positive_nan_and_inf(self):
+    _validate.non_negative(x=float('inf'))
+    _validate.positive(x=float('inf'))
+    for bad in (float('nan'), [0.0, float('nan')]):
+      with self.assertRaisesRegex(ValueError, 'Expected x='):
+        _validate.non_negative(x=bad)
+    for bad in (float('nan'), [1.0, float('nan')]):
+      with self.assertRaisesRegex(ValueError, 'Expected x='):
+        _validate.positive(x=bad)
 
 
 if __name__ == '__main__':

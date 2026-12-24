@@ -46,10 +46,8 @@ SupportedStrategies = (
 
 def _validate_c_col(c_col: np.ndarray) -> None:
   """Validates c_col for DP-BandMF."""
-  if c_col.ndim != 1:
-    raise ValueError('c_col must be a 1D array.')
-  if np.any(c_col < 0):
-    raise ValueError('c_col must be non-negative.')
+  _validate.ndim(1, c_col=c_col)
+  _validate.non_negative(c_col=c_col)
 
 
 def _banded_c_times_x(c_col: np.ndarray, x: np.ndarray) -> np.ndarray:
@@ -186,15 +184,21 @@ def _all_balls_in_bins_modes(
     cycle_length: int,
     c_col_tuple: tuple[float, ...],
 ) -> np.ndarray:
-  """Computes and caches all modes induced by balls-in-bins."""
+  """Computes and caches all unique modes induced by balls-in-bins."""
   first_mode = _balls_in_bins_first_mode(iterations, cycle_length, c_col_tuple)
-  return sp.linalg.toeplitz(first_mode, np.zeros(cycle_length))
+  return sp.linalg.toeplitz(
+      first_mode, np.zeros(min(cycle_length, iterations + 1))
+  )
 
 
 def balls_in_bins_modes(
     strategy: batch_selection.BallsInBinsSampling, c_col: np.ndarray
 ) -> np.ndarray:
-  """Returns all modes of the mixture induced by balls-in-bins sampling.
+  """Returns the modes of the mixture induced by balls-in-bins sampling.
+
+  When ``strategy.cycle_length > strategy.iterations``, the
+  ``strategy.cycle_length - strategy.iterations`` duplicate zero modes are
+  compressed into a single trailing zero column.
 
   Args:
     strategy: The balls-in-bins sampling strategy.
@@ -202,9 +206,16 @@ def balls_in_bins_modes(
       and 1D.
 
   Returns:
-    An array of shape ``(strategy.iterations, strategy.cycle_length)`` whose
-    columns are the equally likely means of the positive distribution in the
-    dominating pair.
+    An array of shape ``(strategy.iterations, min(strategy.cycle_length,
+    strategy.iterations + 1))`` whose columns are the modes of the positive
+    distribution in the dominating pair.
+
+    - If ``strategy.cycle_length <= strategy.iterations``, the positive
+      distribution chooses a mode uniformly at random.
+    - If ``strategy.cycle_length > strategy.iterations``, the last mode is the
+      all-zeros vector. This mode is chosen with probability
+      ``(strategy.cycle_length - strategy.iterations) / strategy.cycle_length``
+      and the other modes each with probability ``1 / strategy.cycle_length``.
   """
   _validate_c_col(c_col)
   return _all_balls_in_bins_modes(
@@ -253,9 +264,12 @@ def _sample_balls_in_bins_modes(
   possible_modes = _all_balls_in_bins_modes(
       iterations, cycle_length, tuple(c_col)
   )
-  counts = rng.multinomial(
-      n=num_samples, pvals=np.full(cycle_length, 1.0 / cycle_length)
-  )
+  num_modes = possible_modes.shape[1]  # min(cycle_length, iterations + 1)
+  pvals = np.full(num_modes, 1.0 / cycle_length)
+  # No-op unless cycle_length > iterations, in which case we have a zero mode
+  # with probability (cycle_length - iterations) / cycle_length.
+  pvals[-1] += (cycle_length - num_modes) / cycle_length
+  counts = rng.multinomial(n=num_samples, pvals=pvals)
   return np.repeat(possible_modes, repeats=counts, axis=1)
 
 
@@ -293,8 +307,7 @@ def _sample_cyclic_poisson_modes(
   _validate.positive(iterations=iterations)
   _validate.positive(cycle_length=cycle_length)
   _validate.in_range(0.0, 1.0, sampling_prob=sampling_prob)
-  if c_col.size > cycle_length:
-    raise ValueError('c_col must have length <= cycle_length.')
+  _validate.in_range(0, cycle_length, c_col_size=c_col.size)
   mode = np.zeros((iterations, num_samples))
   if positive_sample and c_col.size > 0:
     shifts = rng.integers(cycle_length, size=num_samples)
@@ -487,8 +500,7 @@ def _sample_b_min_sep_modes(
     the pre-truncation batch sizes excluding the sensitive example, otherwise
     ``None``.
   """
-  if c_col.size > strategy.min_sep:
-    raise ValueError('c_col must have length less than or equal to min_sep.')
+  _validate.in_range(0, strategy.min_sep, c_col_size=c_col.size)
   if c_col.size > strategy.iterations:
     c_col = c_col[: strategy.iterations]
   if strategy.truncated_batch_size:
@@ -567,11 +579,11 @@ def generate_sample(
   rng = np.random.default_rng(seed)
   aux = None
   if isinstance(strategy, batch_selection.BallsInBinsSampling):
-    if dataset_size is not None:
-      raise ValueError(
-          'Monte Carlo accounting for balls-in-bins sampling does not support '
-          'truncation (yet), so dataset_size should not be set.'
-      )
+    _validate.is_none(
+        'Monte Carlo accounting for balls-in-bins sampling does not support '
+        'truncation (yet), so dataset_size should not be set.',
+        dataset_size=dataset_size,
+    )
     mode = _sample_balls_in_bins_modes(
         iterations=strategy.iterations,
         cycle_length=strategy.cycle_length,
@@ -581,15 +593,14 @@ def generate_sample(
         num_samples=num_samples,
     )
   elif isinstance(strategy, batch_selection.BMinSepSampling):
-    if dataset_size is None and strategy.truncated_batch_size is not None:
-      raise ValueError(
-          'dataset_size must be set if '
-          'strategy.truncated_batch_size is not None.'
+    if strategy.truncated_batch_size is not None:
+      _validate.not_none(
+          'Required when strategy.truncated_batch_size is set.',
+          dataset_size=dataset_size,
       )
+      _validate.positive(truncated_batch_size=strategy.truncated_batch_size)
     if dataset_size is not None:
       _validate.positive(dataset_size=dataset_size)
-    if strategy.truncated_batch_size is not None:
-      _validate.positive(truncated_batch_size=strategy.truncated_batch_size)
     mode, aux = _sample_b_min_sep_modes(
         strategy=strategy,
         c_col=c_col,
@@ -599,11 +610,11 @@ def generate_sample(
         dataset_size=dataset_size,
     )
   elif isinstance(strategy, batch_selection.CyclicPoissonSampling):
-    if dataset_size is not None:
-      raise ValueError(
-          'Monte Carlo accounting for cyclic Poisson sampling does not support '
-          'truncation (yet), so dataset_size should not be set.'
-      )
+    _validate.is_none(
+        'Monte Carlo accounting for cyclic Poisson sampling does not support '
+        'truncation (yet), so dataset_size should not be set.',
+        dataset_size=dataset_size,
+    )
     if strategy.partition_type != batch_selection.PartitionType.INDEPENDENT:
       raise ValueError(
           'Monte Carlo accounting for cyclic Poisson sampling does not support '
@@ -650,7 +661,7 @@ def _compute_balls_in_bins_privacy_loss(
   """
   _validate.positive(epoch_length=epoch_length)
   _validate.positive(sigma=sigma)
-  _validate.equal(expected=2, sample_dimension=sample.ndim)
+  _validate.ndim(2, sample=sample)
   iterations = sample.shape[0]
   _validate_c_col(c_col)
   if c_col.size > iterations:
@@ -660,12 +671,15 @@ def _compute_balls_in_bins_privacy_loss(
   # C.
   first_mode = _balls_in_bins_first_mode(iterations, epoch_length, tuple(c_col))
   dot_products, squared_mode_norms = _sliding_dot_products_and_squared_norms(
-      sample, first_mode, num_shifts=epoch_length
+      sample, first_mode, num_shifts=min(epoch_length, iterations)
   )
   llrs = _normal_llrs(
       dot_products, squared_mode_norms[:, np.newaxis], sigma, mode_scale
   )
-  return sp.special.logsumexp(llrs, axis=0) - np.log(epoch_length)
+  log_sum = sp.special.logsumexp(llrs, axis=0)
+  if epoch_length > iterations:
+    log_sum = np.logaddexp(log_sum, np.log(epoch_length - iterations))
+  return log_sum - np.log(epoch_length)
 
 
 def _compute_cyclic_poisson_privacy_loss(
@@ -694,13 +708,10 @@ def _compute_cyclic_poisson_privacy_loss(
   _validate.positive(cycle_length=cycle_length)
   _validate.positive(sigma=sigma)
   _validate.in_range(0, 1, sampling_prob=sampling_prob)
-  _validate.equal(expected=2, sample_dimension=sample.ndim)
+  _validate.ndim(2, sample=sample)
   iterations = sample.shape[0]
   _validate_c_col(c_col)
-  if c_col.size > cycle_length:
-    raise ValueError(
-        'c_col must have length less than or equal to cycle_length.'
-    )
+  _validate.in_range(0, cycle_length, c_col_size=c_col.size)
   dot_products, squared_mode_norms = _sliding_dot_products_and_squared_norms(
       sample, c_col
   )
@@ -956,19 +967,13 @@ def compute_privacy_loss(
     The privacy loss of the sample, assuming we sample from the distribution in
     the dominating pair where the sensitive example is included.
   """
-  if sample.shape[0] != strategy.iterations:
-    raise ValueError(
-        "sample's size should be (iterations, num_samples), i.e. the first "
-        'dimension must match the number of iterations of the strategy. Got '
-        f'{sample.shape[0]} and {strategy.iterations}.'
-    )
+  _validate.equal(strategy.iterations, sample_iterations=sample.shape[0])
   if mode_scale != 1.0 and not isinstance(
       strategy, batch_selection.BallsInBinsSampling
   ):
     raise ValueError('mode_scale is only supported for balls-in-bins sampling.')
   if isinstance(strategy, batch_selection.BallsInBinsSampling):
-    if aux is not None:
-      raise ValueError('aux must be None for balls-in-bins sampling.')
+    _validate.is_none('aux must be None for balls-in-bins sampling.', aux=aux)
     return _compute_balls_in_bins_privacy_loss(
         epoch_length=strategy.cycle_length,
         sample=sample,
@@ -982,8 +987,8 @@ def compute_privacy_loss(
           'aux for b-min-sep sampling must be set if and only if '
           'strategy.truncated_batch_size is not None.'
       )
-    if aux is not None and aux.shape != sample.shape:
-      raise ValueError('aux must have the same shape as sample.')
+    if aux is not None:
+      _validate.same_shape(sample=sample, aux=aux)
     return _compute_b_min_sep_privacy_loss(
         strategy=strategy,
         samples=sample,
@@ -992,8 +997,7 @@ def compute_privacy_loss(
         rest_batch_sizes=aux,
     )
   elif isinstance(strategy, batch_selection.CyclicPoissonSampling):
-    if aux is not None:
-      raise ValueError('aux must be None for cyclic Poisson sampling.')
+    _validate.is_none('aux must be None for cyclic Poisson sampling.', aux=aux)
     if strategy.partition_type != batch_selection.PartitionType.INDEPENDENT:
       raise ValueError(
           'Only INDEPENDENT partition type is supported for cyclic '

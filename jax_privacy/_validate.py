@@ -12,9 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Centralized validation utilities for jax_privacy."""
+"""Centralized input validation utilities for jax_privacy.
 
-import copy
+Generic validators accept named values via **kwargs so error messages include
+both the parameter name and offending value:
+
+  >>> from jax_privacy import _validate
+  >>> iterations, clip_norm, delta, num_examples = 10, 1.0, 1e-5, None
+  >>> _validate.positive(iterations=iterations, clip_norm=clip_norm)
+  >>> _validate.in_range(0, 1, closed='right', delta=delta)
+  >>> _validate.not_none('Required for truncation.', num_examples=num_examples)
+  Traceback (most recent call last):
+    ...
+  ValueError: Expected num_examples to not be None. Required for truncation.
+"""
+
 import zlib
 
 import jax
@@ -30,16 +42,33 @@ import numpy as np
 def non_negative(**kwargs):
   """Validates that all values are non-negative."""
   for name, value in kwargs.items():
-    if value < 0:
+    if not np.all(np.asarray(value) >= 0):
       raise ValueError(f'Expected {name}={value} >= 0.')
 
 
 def positive(**kwargs):
-  """Validates that all values are positive and finite."""
+  """Validates that all values are positive."""
   for name, value in kwargs.items():
-    # A single negated check also rejects NaN, for which `value <= 0` is False.
-    if not (np.isfinite(value) and value > 0):
+    if not np.all(np.asarray(value) > 0):
       raise ValueError(f'Expected {name}={value} > 0.')
+
+
+def divisible(**kwargs):
+  """Validates that the first keyword argument is divisible by the second."""
+  items = list(kwargs.items())
+  if len(items) != 2:
+    raise ValueError(f'Expected 2 keyword arguments, got {len(items)}.')
+  (a_name, a), (b_name, b) = items[0], items[1]
+  positive(**{b_name: b})
+  if a % b != 0:
+    raise ValueError(f'{a_name}={a} must be divisible by {b_name}={b}.')
+
+
+def finite(context: str = '', **kwargs):
+  """Validates that all values are finite (not inf or nan)."""
+  for name, value in kwargs.items():
+    if not np.all(np.isfinite(np.asarray(value))):
+      raise ValueError(f'Expected {name}={value} to be finite. {context}')
 
 
 def in_range(lo, hi, closed='both', **kwargs):
@@ -58,9 +87,10 @@ def in_range(lo, hi, closed='both', **kwargs):
   lo_closed = closed in ('both', 'left')
   hi_closed = closed in ('both', 'right')
   for name, value in kwargs.items():
-    lo_ok = lo <= value if lo_closed else lo < value
-    hi_ok = value <= hi if hi_closed else value < hi
-    if not (lo_ok and hi_ok):
+    arr = np.asarray(value)
+    lo_ok = (lo <= arr) if lo_closed else (lo < arr)
+    hi_ok = (arr <= hi) if hi_closed else (arr < hi)
+    if not np.all(lo_ok & hi_ok):
       interval = (
           f"{'[' if lo_closed else '('}{lo}, {hi}{']' if hi_closed else ')'}"
       )
@@ -76,6 +106,35 @@ def equal(expected, **kwargs):
       )
 
 
+def ndim(expected: int, **kwargs):
+  """Validates that all values have ``expected`` dimensions."""
+  for name, value in kwargs.items():
+    actual = np.ndim(value)
+    if actual != expected:
+      raise ValueError(
+          f'Expected {name} to have ndim={expected}, got {actual}.'
+      )
+
+
+def non_empty(**kwargs):
+  """Validates that all values are non-empty."""
+  for name, value in kwargs.items():
+    size = value.size if hasattr(value, 'size') else len(value)
+    if size == 0:
+      raise ValueError(f'Expected {name} to be non-empty.')
+
+
+def same_shape(**kwargs):
+  """Validates that all values have the same shape."""
+  shapes = {name: np.shape(value) for name, value in kwargs.items()}
+  if len(set(shapes.values())) > 1:
+    names = ', '.join(kwargs)
+    got = ', '.join(f'{name}={shape}' for name, shape in shapes.items())
+    raise ValueError(
+        f'Expected all of ({names}) to have the same shape, got {got}.'
+    )
+
+
 def same_tree_structure(reference, **kwargs):
   """Validates that all values have the same PyTree structure as reference."""
   expected = jax.tree.structure(reference)
@@ -89,16 +148,26 @@ def same_tree_structure(reference, **kwargs):
 
 def is_int(context: str = '', **kwargs):
   """Validates that all values are integers."""
+  suffix = f' {context}' if context else ''
   for name, value in kwargs.items():
     if value != int(value):
-      raise ValueError(f'Expected {name}={value} to be an integer. {context}')
+      raise ValueError(f'Expected {name}={value} to be an integer.{suffix}')
 
 
 def is_none(context: str = '', **kwargs):
   """Validates that all values are None."""
+  suffix = f' {context}' if context else ''
   for name, value in kwargs.items():
     if value is not None:
-      raise ValueError(f'Expected {name}={value} to be None. {context}')
+      raise ValueError(f'Expected {name}={value} to be None.{suffix}')
+
+
+def not_none(context: str = '', **kwargs):
+  """Validates that all values are not None."""
+  suffix = f' {context}' if context else ''
+  for name, value in kwargs.items():
+    if value is None:
+      raise ValueError(f'Expected {name} to not be None.{suffix}')
 
 
 def batched(pytree, padding_example=None) -> int:
@@ -150,16 +219,13 @@ def batched(pytree, padding_example=None) -> int:
   return sizes.pop()
 
 
-def multihost(first_example, rng):
-  """Validates that the dataset and RNG match across all JAX processes."""
+def equal_across_hosts(**kwargs):
+  """Validates that all provided array PyTrees match across JAX processes."""
   if jax.process_count() > 1:
-    to_bytes = lambda x: getattr(x, 'tobytes', lambda: str(x).encode())()
-    crcs = [
-        zlib.crc32(to_bytes(x)) % 2**31 for x in jax.tree.leaves(first_example)
-    ]
-    seed = copy.deepcopy(np.random.default_rng(rng)).integers(2**31)
+    crc = lambda x: zlib.crc32(np.asarray(x).tobytes()) % 2**31
+    hashes = jax.tree.map(crc, kwargs)
     multihost_utils.assert_equal(
-        (seed, *crcs), 'dataset and rng must match across all JAX processes'
+        hashes, f'{list(kwargs)} must match across all JAX processes'
     )
 
 
@@ -176,8 +242,7 @@ def bounded_1d(strategy, max_size):
     ValueError: If the strategy is not 1D or its size is out of range.
   """
   arr = np.asarray(strategy)
-  if arr.ndim != 1:
-    raise ValueError(f'strategy must be a 1D array, got {arr.ndim}D.')
+  ndim(1, strategy=arr)
   if arr.size == 0 or arr.size > max_size:
     raise ValueError(
         f'strategy size must be in [1, {max_size}], got {arr.size}.'
@@ -188,12 +253,9 @@ def unique_edge_pairs(example_ids, user_ids):
   """Validates parallel edge-list arrays for a MultiOwnerGraph."""
   example_ids = np.asarray(example_ids)
   user_ids = np.asarray(user_ids)
-  if example_ids.ndim != 1 or user_ids.ndim != 1:
-    raise ValueError('example_ids and user_ids must be 1D arrays.')
-  if len(example_ids) != len(user_ids):
-    raise ValueError('example_ids and user_ids must have the same length')
-  if len(example_ids) == 0:
-    raise ValueError('empty graphs are not allowed.')
+  ndim(1, example_ids=example_ids, user_ids=user_ids)
+  same_shape(example_ids=example_ids, user_ids=user_ids)
+  non_empty(example_ids=example_ids)
   pairs = np.stack([example_ids, user_ids], axis=1)
   if len(np.unique(pairs, axis=0)) < len(pairs):
     raise ValueError('Duplicate (example, user) id pairs are not allowed.')
